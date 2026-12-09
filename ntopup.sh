@@ -8,6 +8,7 @@
 #                            print what is needed for the licences
 #   bash ntopup.sh licence   SystemID / version / licence state of n2disk and nprobe + request text
 #   bash ntopup.sh after     after the new licences are in place: restart capture, licence, recording, ratio
+# depcheck.py checks every dependency against installed packages + the bundle (dpkg --dry-run misses missing libraries).
 # Licence files (/etc/*.license) are never moved or deleted, only copied to the backup.
 # Logs and backups: /root/ntopup/
 set -u
@@ -56,12 +57,13 @@ licinfo() {  # one block per product: version, SystemID, licence line
 sysid() { sh -c "timeout 30 $1 2>&1" | sed -n 's/.*System *I[Dd]: *\([^ ]*\).*/\1/p' | head -1; }
 request() {
   local nv pv ns ps
-  nv=$(inst n2disk); pv=$(inst nprobe); ns=$(sysid "n2disk -V"); ps=$(sysid "nprobe --version")
+  nv=$(sh -c "timeout 30 n2disk -V 2>&1" | sed -n 's/^Version: *//p' | head -1); pv=$(sh -c "timeout 30 nprobe --version 2>&1" | sed -n 's/^Version: *//p' | head -1)
+  nv=${nv:-$(inst n2disk)}; pv=${pv:-$(inst nprobe)}; ns=$(sysid "n2disk -V"); ps=$(sysid "nprobe --version")
   hdr "LICENCE REQUEST (photo this)"
   echo "  host     $(hostname)   $(date +%Y-%m-%d)"
   echo "  n2disk   version $nv   SystemID ${ns:-(not readable: n2disk -V)}"
   echo "  nprobe   version $pv   SystemID ${ps:-(not readable: nprobe --version)}"
-  echo "  each product needs its own licence for this version (n2disk ${nv%%.[0-9][0-9][0-9][0-9][0-9][0-9]-*}, nprobe ${pv%%.[0-9][0-9][0-9][0-9][0-9][0-9]-*}) and its own SystemID"
+  echo "  each product needs its own licence for its own SystemID and this version (n2disk $(echo $nv | cut -d. -f1,2), nprobe $(echo $pv | cut -d. -f1,2))"
   echo "  put them in /etc/n2disk.license and /etc/nprobe.license, then: bash ntopup.sh after"; }
 
 # --- selection: all ntop debs, other debs only when that package is not installed at all
@@ -111,11 +113,11 @@ preflight() {
     fi
   fi
 
-  hdr "dpkg dry run"
-  if DEBIAN_FRONTEND=noninteractive dpkg --dry-run -i $(ignore_opts) $SEL >$ST/dryrun.log 2>&1; then ok "dpkg would install cleanly"
-  else grep -iE 'depends|error|conflict|however|not installed|version of' $ST/dryrun.log | head -20 | sed 's/^/    /'
-    bad "dpkg dry run reports problems (log $ST/dryrun.log)"; fi
-
+  hdr "dependencies (installed + bundle)"
+  if ! have python3; then warn "no python3: falling back to dpkg --dry-run, which can miss a missing library"
+    DEBIAN_FRONTEND=noninteractive dpkg --dry-run -i $(ignore_opts) $SEL >$ST/deps.log 2>&1 && ok "dpkg dry run clean" || { tail -15 $ST/deps.log; bad "dpkg dry run reports problems"; }
+  elif python3 -I $HERE/depcheck.py "$(ignore_opts | sed 's/^--ignore-depends=//')" $SEL >$ST/deps.log 2>&1; then ok "every dependency is satisfied"
+  else cat $ST/deps.log | head -20; bad "missing dependencies: dpkg would leave n2disk/nprobe unconfigured, do not install"; fi
   hdr "capture units"
   for u in $(units); do b=$(execbin $u)
     printf "  %-32s %-9s %-9s %s\n" $u "$(systemctl is-active $u)" "$(systemctl is-enabled $u 2>/dev/null)" "$b"
@@ -151,7 +153,7 @@ install)
   ( licinfo ) > $BK/licence.before 2>&1
   hdr "ratio before"; ratio | tee $BK/ratio.before
   U=$(running | tr '\n' ' '); echo "$U" > $ST/units; echo "$U" > $BK/units.running
-  hdr "stop: $U"; [ -n "$U" ] && systemctl stop $U
+  hdr "stop: $U"; [ -n "${U// }" ] && systemctl stop $U
 
   hdr "dpkg -i (noninteractive, keep modified configs)"
   select_debs
@@ -172,20 +174,22 @@ install)
     r=$(awk '$1=="pf_ring"{print $3}' /proc/modules)
     if [ "${r:-0}" != 0 ]; then ls /proc/net/pf_ring/ | grep -E '^[0-9]+-' | sed 's/^/  ring still open: /'
       bad "pf_ring is still in use, not reloaded (old module stays loaded until reboot)"
+    elif systemctl cat pf_ring.service >/dev/null 2>&1 && [ -s /etc/pf_ring/pf_ring.conf ]; then
+      systemctl restart pf_ring || bad "systemctl restart pf_ring failed: journalctl -u pf_ring -n 30"
     else rmmod pf_ring 2>/dev/null; modprobe pf_ring || bad "modprobe pf_ring FAILED: capture down. Old module: insmod $BK/pf_ring.ko.old"; fi
   fi
   echo "  loaded:  $(loaded)"; [ "$(loaded | awk '{print $1}')" = "${PFV%.*}" ] && ok "new pf_ring loaded (has the netns fix)"
   systemctl is-enabled pf_ring >/dev/null 2>&1 && echo "  pf_ring.service: $(systemctl is-active pf_ring)"
 
   hdr "changed configs / units (vs backup)"
-  for f in $BK/units/*.service; do c=/etc/systemd/system/${f##*/}; [ -f $c ] || c=/lib/systemd/system/${f##*/}
+  for f in $BK/units/*.service; do [ -f "$f" ] || continue; c=/etc/systemd/system/${f##*/}; [ -f $c ] || c=/lib/systemd/system/${f##*/}
     cmp -s $f $c || { echo "  CHANGED $c (old: $f)"; diff $f $c | head -8 | sed 's/^/      /'; }; done
   for d in n2disk nprobe pf_ring cluster; do [ -d $BK/etc/$d ] && diff -rq $BK/etc/$d /etc/$d 2>/dev/null | grep -v '^Only in /etc' | sed 's/^/  /'; done
   ls /etc/nprobe/*.dpkg-* /etc/n2disk/*.dpkg-* 2>/dev/null | sed 's/^/  new default kept aside: /'
   for p in /etc/*.license; do [ -f "$p" ] && cmp -s "$p" "$BK/etc/${p##*/}" && ok "licence file unchanged: $p"; done
   systemctl daemon-reload
 
-  hdr "start: $U"; [ -n "$U" ] && systemctl start $U; sleep 15
+  hdr "start: $U"; [ -n "${U// }" ] && systemctl start $U; sleep 15
   for u in $U; do s=$(systemctl is-active $u); printf "  %-32s %s\n" $u $s
     [ "$s" = active ] || journalctl -u $u -n 40 --no-pager 2>/dev/null | grep -iE 'licen|error|fail' | tail -2 | sed 's/^/      /'; done
   echo "  (without licences for the new versions n2disk/nprobe stop or run limited: expected until 'after')"
@@ -201,7 +205,7 @@ after)
   U=$(cat $ST/units 2>/dev/null); [ -n "$U" ] || U=$(units | tr '\n' ' ')
   hdr "licence files"; ls -l /etc/*.license 2>/dev/null | sed 's/^/  /'
   hdr "licences"; licinfo
-  hdr "restart: $U"; systemctl restart $U; sleep 20
+  hdr "restart: $U"; [ -n "${U// }" ] && systemctl restart $U; sleep 20
   for u in $U; do s=$(systemctl is-active $u); printf "  %-32s %s\n" $u $s
     [ "$s" = active ] || journalctl -u $u -n 40 --no-pager 2>/dev/null | grep -iE 'licen|error|fail' | tail -3 | sed 's/^/      /'; done
   hdr "pf_ring"; echo "  loaded: $(loaded)   netns: $(netns)"
