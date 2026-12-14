@@ -138,6 +138,10 @@ check() {
   else echo "PROBE SIDE: $FAILS problem(s). Fix: bash flowfix.sh fix"; fi; }
 have_tcpdump() { command -v tcpdump >/dev/null 2>&1; }
 
+stopnp() {   # stop every nprobe and wait until it is really gone (licence: one instance)
+  local i; pkill -x nprobe 2>/dev/null
+  for i in $(seq 1 20); do [ -z "$(pids)" ] && return 0; sleep 1; done
+  pkill -9 -x nprobe 2>/dev/null; sleep 2; [ -z "$(pids)" ] || echo "  WARN  nprobe still running: $(pids)"; }
 start_nprobe() {
   local t0; t0=$(date '+%F %T')
   if systemctl cat $UNIT >/dev/null 2>&1 && systemctl is-enabled --quiet $UNIT; then systemctl restart $UNIT
@@ -165,20 +169,20 @@ fix)
   [ -n "$P" ] && [ -z "$(ring)" ] && need=1
   if [ $need = 0 ] && have_tcpdump && [ "$(sent 10)" = 0 ]; then need=1; fi
   if [ $need = 1 ]; then
-    [ -n "$P" ] && { echo "  stopping nprobe: $P"; systemctl stop $UNIT 2>/dev/null; pkill -x nprobe; sleep 3; pkill -9 -x nprobe 2>/dev/null; }
+    [ -n "$P" ] && { echo "  stopping nprobe: $P"; systemctl stop $UNIT 2>/dev/null; stopnp; }
     echo "  starting nprobe with the profile ($CMDF)"; start_nprobe
   else echo "  nprobe looks fine, nothing restarted"; fi
   check ;;
 run)
   hdr "nprobe in the foreground for 20 s (profile without -G), output -> $ST/run.out"
-  [ -n "$(pids)" ] && { pkill -x nprobe; sleep 3; }
+  [ -n "$(pids)" ] && stopnp
   ( cd /root && tr '\0' '\n' < "$CMDF" | grep -vx -- '-G' | tr '\n' '\0' | timeout 20 xargs -0 env > $ST/run.out 2>&1 ); echo "  exit code $?  (124 = still running after 20 s = it starts fine)"
   grep -iE 'error|fail|invalid|unable|cannot|denied|licen|no such|unknown|warning|exporting|capturing|bytes long' $ST/run.out | head -20 | cut -c1-160 | sed 's/^/  /'
   echo "  last lines:"; tail -5 $ST/run.out | cut -c1-160 | sed 's/^/  /'
   echo "  nprobe is NOT left running. Start it: bash flowfix.sh fix" ;;
 minimal)
   hdr "TEST with the core Sycope template (not the customer profile)"
-  P=$(pids); [ -n "$P" ] && { systemctl stop $UNIT 2>/dev/null; pkill -x nprobe; sleep 3; pkill -9 -x nprobe 2>/dev/null; }
+  P=$(pids); [ -n "$P" ] && { systemctl stop $UNIT 2>/dev/null; stopnp; }
   ( cd /root && nprobe -n "$COLL" -i "$IFACE" -t 60 -d 15 -u 1 -Q 2 -V 10 -T "$CORE" -G >/dev/null 2>&1 ); sleep 8
   echo "  started: $(pgrep -a -x nprobe | cut -c1-100)"
   echo "  interfaces: $IFACE"
@@ -206,7 +210,7 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   echo "  wrote /etc/systemd/system/$UNIT"; systemctl cat $UNIT | grep ExecStart | cut -c1-160
-  P=$(pids); [ -n "$P" ] && { echo "  stopping manual nprobe: $P"; pkill -x nprobe; sleep 3; pkill -9 -x nprobe 2>/dev/null; }
+  P=$(pids); [ -n "$P" ] && { echo "  stopping manual nprobe: $P"; stopnp; }
   systemctl enable --now $UNIT; sleep 8
   systemctl is-active --quiet $UNIT && ok "$UNIT active and enabled (starts at boot)" || {
     journalctl -u $UNIT -n 20 --no-pager | sed 's/^/  /'; bad "$UNIT did not start; back to the manual way:"
