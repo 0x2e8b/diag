@@ -4,6 +4,7 @@
 #                           packets leaving to the collector, disk, reboot, factory nprobe.service
 #   bash flowfix.sh fix     start/restart nprobe with the profile when it is missing, broken, not exporting or runs
 #                           other arguments (FORCE=1: always restart), then check again
+#   bash flowfix.sh run     nprobe from the profile in the foreground for 20 s: shows why it does not start
 #   bash flowfix.sh logs    READ-ONLY: error lines of every relevant log, grouped (LOGSINCE="-24h" default,
 #                           e.g. LOGSINCE="2026-12-09 13:00")
 #   bash flowfix.sh unit    install nprobe-sycope.service from the profile so nprobe survives a reboot
@@ -138,9 +139,16 @@ check() {
 have_tcpdump() { command -v tcpdump >/dev/null 2>&1; }
 
 start_nprobe() {
+  local t0; t0=$(date '+%F %T')
   if systemctl cat $UNIT >/dev/null 2>&1 && systemctl is-enabled --quiet $UNIT; then systemctl restart $UNIT
-  else ( cd /root && xargs -0 -a "$CMDF" env >/dev/null 2>&1 ); fi
-  sleep 8; }
+  else ( cd /root && xargs -0 -a "$CMDF" env > $ST/start.out 2>&1 ); fi
+  sleep 8
+  if [ -z "$(pids)" ]; then
+    bad "nprobe exited right after the start. Its last words:"
+    { cat $ST/start.out 2>/dev/null; journalctl --since "$t0" --no-pager -o cat 2>/dev/null | grep -iE 'nprobe'; } |
+      grep -iE 'error|fail|invalid|unable|cannot|denied|licen|no such|unknown|exit|abort' | tail -12 | cut -c1-160 | sed 's/^/      /'
+    echo "  more: bash flowfix.sh run   (nprobe in the foreground for 20 s)"
+  fi; }
 
 case $MODE in
 check) check ;;
@@ -161,6 +169,13 @@ fix)
     echo "  starting nprobe with the profile ($CMDF)"; start_nprobe
   else echo "  nprobe looks fine, nothing restarted"; fi
   check ;;
+run)
+  hdr "nprobe in the foreground for 20 s (profile without -G), output -> $ST/run.out"
+  [ -n "$(pids)" ] && { pkill -x nprobe; sleep 3; }
+  ( cd /root && tr '\0' '\n' < "$CMDF" | grep -vx -- '-G' | tr '\n' '\0' | timeout 20 xargs -0 env > $ST/run.out 2>&1 ); echo "  exit code $?  (124 = still running after 20 s = it starts fine)"
+  grep -iE 'error|fail|invalid|unable|cannot|denied|licen|no such|unknown|warning|exporting|capturing|bytes long' $ST/run.out | head -20 | cut -c1-160 | sed 's/^/  /'
+  echo "  last lines:"; tail -5 $ST/run.out | cut -c1-160 | sed 's/^/  /'
+  echo "  nprobe is NOT left running. Start it: bash flowfix.sh fix" ;;
 minimal)
   hdr "TEST with the core Sycope template (not the customer profile)"
   P=$(pids); [ -n "$P" ] && { systemctl stop $UNIT 2>/dev/null; pkill -x nprobe; sleep 3; pkill -9 -x nprobe 2>/dev/null; }
