@@ -100,7 +100,9 @@ check() {
       if tr '\0' '\n' < /proc/$p/cmdline | grep -qx -- "$COLL"; then
         n=$(tplargs $p); [ "$n" = 1 ] && ok "pid $p: exports to $COLL, template is one argument" ||
           bad "pid $p: template split into $n arguments (typed by hand): Sycope gets almost empty flows"
-        cmp -s /proc/$p/cmdline $CMDF && ok "pid $p runs exactly the profile" || warn "pid $p argv differs from the profile"
+        ri=$(tr '\0' '\n' < /proc/$p/cmdline | awk 'p{print;exit} {p=($0=="-i")}')
+        if cmp -s <(tr '\0' '\n' < /proc/$p/cmdline | awk 'p{print "IF";p=0;next} {p=($0=="-i");print}') <(tr '\0' '\n' < $CMDF | awk 'p{print "IF";p=0;next} {p=($0=="-i");print}')
+        then ok "pid $p runs the profile (interfaces: $ri)"; else warn "pid $p argv differs from the profile (not only -i)"; fi
         journalctl --since "$(date -d "$(ps -o lstart= -p $p)" "+%F %T")" --no-pager 2>/dev/null | grep -E "nprobe\[[0-9]+\]" | grep -iE "warning|unknown|invalid|error|bytes long|template" | head -8 | sed 's/^/      /'
       else warn "pid $p does not export to $COLL (factory nprobe.service or another instance)"; fi
     done; fi
@@ -125,7 +127,10 @@ check() {
   hdr "export to $COLL"
   echo "  route: $(ip route get $CHOST 2>/dev/null | head -1)"
   if have_tcpdump; then echo "  watching up to 40 s (first flows leave after the idle timeout)"; n=$(sent 40)
-    [ "$n" -gt 0 ] && ok "$n flow packets left for $COLL" || bad "no flow packets leave for $COLL in 40 s"
+    age=999; for p in $P; do a=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); [ -n "$a" ] && [ "$a" -lt "$age" ] && age=$a; done
+    if [ "$n" -gt 0 ]; then ok "$n flow packets left for $COLL"
+    elif [ "$age" -lt 150 ]; then warn "no flow packets in 40 s, but nprobe started only $((age-40))s before the watch: first export can take ~1-2 min, rerun: bash flowfix.sh check"
+    else bad "no flow packets leave for $COLL in 40 s"; fi
   else warn "tcpdump missing: cannot see the export"; fi
   journalctl --since "-15min" --no-pager 2>/dev/null | grep -E 'nprobe\[' | grep -E 'Flow export stats|drop stats' | tail -2 | sed 's/^/  /'
 
