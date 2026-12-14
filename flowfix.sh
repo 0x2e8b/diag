@@ -11,11 +11,16 @@
 #                           to see whether Sycope rejects a field of nprobe 11.2; back: bash flowfix.sh fix
 # Profile = nprobe-sycope.args in this repo (one argument per line), recorded from the process that ran
 # 2026-09-23..2026-12-09; PROFILE=host uses /root/ntopup/nprobe.cmdline from the host instead.
+#   bash flowfix.sh both       = IFACES=<n2disk NICs> FORCE=1 fix   (nprobe on every NIC n2disk records)
+#   bash flowfix.sh both-unit  = the same as a systemd unit (survives a reboot)
 # IFACES=eno1np0,eno2np1 overrides the capture interface(s) of the profile (one nprobe, one PF_RING ring on
 # both NICs, like n2disk). Do it after flows are back with the plain profile, then FORCE=1 ... fix, then unit.
 # Ubuntu 24.04: everything is in the journal (no /var/log/syslog).
 # Never touches n2disk or the licence files.
 set -u
+case ${1:-} in both|both-unit) IFACES=$(sed -nE 's/^\s*(-i|--interface)[= ]+//p' /etc/n2disk/n2disk.conf 2>/dev/null | head -1); FORCE=1
+  [ -n "$IFACES" ] || { echo "STOP: no -i in /etc/n2disk/n2disk.conf"; exit 1; }; MODE=${1%-unit}; [ "$1" = both-unit ] && MODE=unit ;; *) MODE=${1:-check} ;; esac
+[ "$MODE" = both ] && MODE=fix
 HERE=$(cd "$(dirname "$0")" && pwd); HOSTF=/root/ntopup/nprobe.cmdline; ST=/root/flowfix; mkdir -p $ST
 if [ "${PROFILE:-repo}" = host ]; then SRC=$(tr '\0' '\n' < $HOSTF 2>/dev/null); else SRC=$(cat $HERE/nprobe-sycope.args 2>/dev/null); fi
 CMDF=$ST/profile.cmdline
@@ -26,8 +31,11 @@ UNIT=nprobe-sycope.service
 FAILS=0
 hdr()  { echo; echo "=== $*"; }
 ok()   { echo "  ok    $*"; }
-bad()  { echo "  FAIL  $*"; FAILS=$((FAILS+1)); }
-warn() { echo "  WARN  $*"; }
+SUM=$(mktemp)
+bad()  { echo "  FAIL  $*"; FAILS=$((FAILS+1)); echo "FAIL  $*" >> $SUM; }
+warn() { echo "  WARN  $*"; echo "WARN  $*" >> $SUM; }
+summary() { echo; echo "===== SUMMARY (photo this) ====="; echo "  $(hostname) $(date '+%F %T')  nprobe: $(pgrep -x nprobe | tr '\n' ' ')  if: $IFACE"
+  sort -u $SUM | cut -c1-150 | sed 's/^/  /'; [ -s $SUM ] || echo "  no FAIL / WARN"; echo "  full log: $LOG"; }
 die()  { echo; echo "STOP: $*"; echo "log: $LOG"; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root"
 [ -n "$SRC" ] || die "no profile: git pull (nprobe-sycope.args), or PROFILE=host needs $HOSTF"
@@ -70,6 +78,7 @@ logs() {
   for i in $ALLIF; do [ -d /sys/class/net/$i ] && echo "  -- $i: link $(cat /sys/class/net/$i/operstate), rx_missed_errors $(cat /sys/class/net/$i/statistics/rx_missed_errors 2>/dev/null) (cumulative, wraps at 2^32)"; done; }
 
 check() {
+  : > $SUM
   FAILS=0
   hdr "host"; echo "  $(hostname)  $(date '+%F %T %Z')  up $(uptime -p)  (boot $(uptime -s))"
   echo "  collector from saved argv: $COLL   capture interface: $IFACE"
@@ -133,7 +142,7 @@ start_nprobe() {
   else ( cd /root && xargs -0 -a "$CMDF" env >/dev/null 2>&1 ); fi
   sleep 8; }
 
-case ${1:-check} in
+case $MODE in
 check) check ;;
 logs)  logs ;;
 fix)
@@ -188,6 +197,6 @@ EOF
     journalctl -u $UNIT -n 20 --no-pager | sed 's/^/  /'; bad "$UNIT did not start; back to the manual way:"
     systemctl disable --now $UNIT; ( cd /root && xargs -0 -a "$CMDF" env >/dev/null 2>&1 ); echo "  manual nprobe started again"; }
   check ;;
-*) sed -n '2,8p' "$0" ;;
+*) sed -n '2,20p' "$0"; exit 0 ;;
 esac
-echo "log: $LOG"
+summary; rm -f $SUM
