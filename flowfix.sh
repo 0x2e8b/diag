@@ -126,11 +126,12 @@ check() {
 
   hdr "export to $COLL"
   echo "  route: $(ip route get $CHOST 2>/dev/null | head -1)"
-  if have_tcpdump; then echo "  watching up to 40 s (first flows leave after the idle timeout)"; n=$(sent 40)
-    age=999; for p in $P; do a=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); [ -n "$a" ] && [ "$a" -lt "$age" ] && age=$a; done
+  if have_tcpdump; then age=$(npage); w=40; [ "$age" -lt 150 ] && w=$((150-age)); [ $w -lt 40 ] && w=40
+    [ "$age" -lt 150 ] && echo "  nprobe started ${age}s ago: watching ${w}s (the first flows leave ~1-2 min after a start)" || echo "  watching up to ${w}s"
+    n=$(sent $w)
     if [ "$n" -gt 0 ]; then ok "$n flow packets left for $COLL"
-    elif [ "$age" -lt 150 ]; then warn "no flow packets in 40 s, but nprobe started only $((age-40))s before the watch: first export can take ~1-2 min, rerun: bash flowfix.sh check"
-    else bad "no flow packets leave for $COLL in 40 s"; fi
+    elif [ -z "$P" ]; then bad "no flow packets leave for $COLL (no nprobe)"
+    else bad "no flow packets leave for $COLL in ${w}s although nprobe runs for $(npage)s"; fi
   else warn "tcpdump missing: cannot see the export"; fi
   journalctl --since "-15min" --no-pager 2>/dev/null | grep -E 'nprobe\[' | grep -E 'Flow export stats|drop stats' | tail -2 | sed 's/^/  /'
 
@@ -141,6 +142,7 @@ check() {
     echo "    sends a new Source ID / template), template or parse errors in the collector"
     echo "  - do the other flow sources stop too? then it is Sycope itself (disk, services), not the probe"
   else echo "PROBE SIDE: $FAILS problem(s). Fix: bash flowfix.sh fix"; fi; }
+npage() { local m=999999 p a; for p in $(pids); do a=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); [ -n "$a" ] && [ "$a" -lt "$m" ] && m=$a; done; echo $m; }
 have_tcpdump() { command -v tcpdump >/dev/null 2>&1; }
 
 stopnp() {   # stop every nprobe and wait until it is really gone (licence: one instance)
@@ -172,7 +174,7 @@ fix)
     cmp -s /proc/$p/cmdline $CMDF || { systemctl is-active --quiet $UNIT || need=1; }; done
   [ "${FORCE:-0}" = 1 ] && need=1
   [ -n "$P" ] && [ -z "$(ring)" ] && need=1
-  if [ $need = 0 ] && have_tcpdump && [ "$(sent 40)" = 0 ]; then need=1; fi
+  if [ $need = 0 ] && have_tcpdump && [ "$(npage)" -ge 150 ] && [ "$(sent 40)" = 0 ]; then need=1; fi
   if [ $need = 1 ]; then
     [ -n "$P" ] && { echo "  stopping nprobe: $P"; systemctl stop $UNIT 2>/dev/null; stopnp; }
     echo "  starting nprobe with the profile ($CMDF)"; start_nprobe
