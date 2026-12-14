@@ -4,6 +4,8 @@
 #                           packets leaving to the collector, disk, reboot, factory nprobe.service
 #   bash flowfix.sh fix     start/restart nprobe with the profile when it is missing, broken, not exporting or runs
 #                           other arguments (FORCE=1: always restart), then check again
+#   bash flowfix.sh logs    READ-ONLY: error lines of every relevant log, grouped (LOGSINCE="-24h" default,
+#                           e.g. LOGSINCE="2026-12-09 13:00")
 #   bash flowfix.sh unit    install nprobe-sycope.service from the profile so nprobe survives a reboot
 #   bash flowfix.sh minimal TEST: same collector/interface, only the core Sycope template (recorder installer),
 #                           to see whether Sycope rejects a field of nprobe 11.2; back: bash flowfix.sh fix
@@ -31,6 +33,34 @@ ring() { local p; for p in $(pids); do ls /proc/net/pf_ring/ 2>/dev/null | grep 
 ringpk() { awk -F': *' '/^Tot Packets/{print $2}' /proc/net/pf_ring/$1 2>/dev/null; }
 tplargs() { tr '\0' '\n' < /proc/$1/cmdline | grep -c '%'; }
 sent() { timeout ${1:-10} tcpdump -ni any -c 20 "udp and dst host $CHOST and dst port $CPORT" 2>/dev/null | wc -l; }
+
+ERRRE='error|fail|fatal|invalid|expired|unknown|denied|refused|unable|cannot|can.t |segfault|oom|out of memory|killed|link is down|link down|no such|timeout|timed out|overflow|lost|drop|exception|abort|panic'
+NOISE='drop stats: *\[0 bytes|\[0 flows/0\.00 %\]|Tot Pkt Lost *: *0|errors: 0|0 drop|dropped 0|ExecStopPost|reset-failed'
+grp() {   # stdin journal/log lines -> "count  first .. last  message", newest groups last, max $1 groups
+  grep -iE "$ERRRE" | grep -viE "$NOISE" | awk -v max=${1:-12} '
+    { t=$1" "$2" "$3; m=$0; sub(/^[A-Z][a-z][a-z] +[0-9]+ [0-9:]+ [^ ]+ /,"",m); k=m
+      gsub(/\[[0-9]+\]/,"[]",k); gsub(/[0-9][0-9]\/[A-Za-z]{3}\/[0-9]{4} [0-9:]{8} /,"",k); gsub(/0x[0-9a-f]+|[0-9]{3,}/,"N",k)
+      if(!(k in n)){o[++c]=k; f[k]=t; s[k]=m}; n[k]++; l[k]=t }
+    END{ st=(c>max?c-max+1:1); if(c>max) printf "    (%d older kinds of lines not shown)\n", c-max
+         for(i=st;i<=c;i++){k=o[i]; printf "    %5dx  %s .. %s  %s\n", n[k], f[k], l[k], substr(s[k],1,170)} }'; }
+logs() {
+  local since=${LOGSINCE:--24h} u x
+  hdr "logs since $since: error lines (count, first .. last, message)"
+  for u in nprobe-sycope.service nprobe.service n2disk.service pf_ring.service cluster.service ntop-license-manager.service; do
+    systemctl cat $u >/dev/null 2>&1 || continue
+    x=$(journalctl -u $u --since "$since" --no-pager -o short 2>/dev/null | grp 10)
+    [ -n "$x" ] && { echo "  -- $u"; echo "$x"; } || echo "  -- $u: no error lines"; done
+  x=$(journalctl -t nprobe --since "$since" --no-pager -o short 2>/dev/null | grp 15)   # manual nprobe (-G logs to the journal as nprobe)
+  [ -n "$x" ] && { echo "  -- nprobe (manual process, journal tag nprobe)"; echo "$x"; } || echo "  -- nprobe (journal tag nprobe): no error lines"
+  x=$(journalctl -k --since "$since" --no-pager -o short 2>/dev/null | grep -iE 'pf_ring|i40e|ice|eno[0-9]|link|oom|segfault|nprobe|n2disk|dkms|hung|nvme|blk|ext4|xfs|I/O error' | grp 15)
+  [ -n "$x" ] && { echo "  -- kernel"; echo "$x"; } || echo "  -- kernel: no relevant error lines"
+  x=$(journalctl --since "$since" --no-pager -o short 2>/dev/null | grep -E 'systemd\[1\]' | grep -iE 'nprobe|n2disk|pf_ring|cluster' | grp 10)
+  [ -n "$x" ] && { echo "  -- systemd about nprobe/n2disk/pf_ring"; echo "$x"; }
+  for f in /var/log/ntop-systemd.log /var/log/nprobe/*.log /var/log/n2disk/*.log /var/log/dpkg.log /root/ntopup/dpkg-*.log; do
+    [ -f "$f" ] || continue; x=$(tail -n 3000 "$f" | grp 6)
+    [ -n "$x" ] && { echo "  -- $f (last 3000 lines)"; echo "$x"; }; done
+  if [ -n "$(pids)" ]; then x=$(for r in $(ring); do awk -F': *' '/^Tot Pkt Lost/{print "    ring '"$r"' lost so far: " $2}' /proc/net/pf_ring/$r; done); [ -n "$x" ] && { echo "  -- PF_RING"; echo "$x"; }; fi
+  for i in $IFACE eno2np1; do [ -d /sys/class/net/$i ] && echo "  -- $i: link $(cat /sys/class/net/$i/operstate), rx_missed_errors $(cat /sys/class/net/$i/statistics/rx_missed_errors 2>/dev/null) (cumulative, wraps at 2^32)"; done; }
 
 check() {
   FAILS=0
@@ -78,6 +108,7 @@ check() {
   else warn "tcpdump missing: cannot see the export"; fi
   journalctl --since "-15min" --no-pager 2>/dev/null | grep -E 'nprobe\[' | grep -E 'Flow export stats|drop stats' | tail -2 | sed 's/^/  /'
 
+  logs
   echo; if [ $FAILS = 0 ]; then
     echo "PROBE SIDE OK: flows leave for $COLL. If Sycope still shows nothing, look at Sycope:"
     echo "  - flow sources / devices: last seen of this probe, a NEW unassigned source (nprobe 11.2 since 2026-12-09"
@@ -93,6 +124,7 @@ start_nprobe() {
 
 case ${1:-check} in
 check) check ;;
+logs)  logs ;;
 fix)
   hdr "fix"
   systemctl is-active --quiet nprobe.service 2>/dev/null && { systemctl stop nprobe.service; systemctl disable nprobe.service 2>/dev/null; echo "  stopped + disabled factory nprobe.service"; }
