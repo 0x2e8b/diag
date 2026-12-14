@@ -44,11 +44,11 @@ arg()  { tr '\0' '\n' < "$CMDF" | awk -v o="$1" 'f{print; exit} $0==o{f=1}'; }  
 COLL=$(arg -n); IFACE=$(arg -i); CHOST=${COLL%:*}; CPORT=${COLL##*:}
 N2IF=$(sed -nE 's/^\s*(-i|--interface)[= ]+//p' /etc/n2disk/n2disk.conf 2>/dev/null | head -1)
 ALLIF=$(echo "$IFACE,$N2IF" | tr ',' '\n' | grep . | sort -u | tr '\n' ' ')
-pids() { pgrep -x nprobe; }
+pids() { { pgrep -x nprobe; pgrep -f "(^|/)nprobe( |$)"; systemctl show -p MainPID --value $UNIT 2>/dev/null | grep -v "^0$"; } | sort -un | while read -r p; do [ -d /proc/$p ] && [ "$p" != $$ ] && grep -qa nprobe /proc/$p/cmdline && echo $p; done; }
 ring() { local p; for p in $(pids); do ls /proc/net/pf_ring/ 2>/dev/null | grep -E "^$p-" ; done; }
 ringpk() { awk -F': *' '/^Tot Packets/{print $2}' /proc/net/pf_ring/$1 2>/dev/null; }
 tplargs() { tr '\0' '\n' < /proc/$1/cmdline | grep -c '%'; }
-sent() { timeout ${1:-10} tcpdump -ni any -c 20 "udp and dst host $CHOST and dst port $CPORT" 2>/dev/null | wc -l; }
+sent() { timeout ${1:-40} tcpdump -ni any -c 20 "udp and dst host $CHOST and dst port $CPORT" 2>/dev/null | wc -l; }
 
 ERRRE='error|fail|fatal|invalid|expired|unknown|denied|refused|unable|cannot|can.t |segfault|oom|out of memory|killed|link is down|link down|no such|timeout|timed out|overflow|lost|drop|exception|abort|panic'
 NOISE='drop stats: *\[0 bytes|\[0 flows/0\.00 %\]|Tot Pkt Lost *: *0|errors: 0|0 drop|dropped 0|ExecStopPost|reset-failed'
@@ -124,8 +124,8 @@ check() {
 
   hdr "export to $COLL"
   echo "  route: $(ip route get $CHOST 2>/dev/null | head -1)"
-  if have_tcpdump; then n=$(sent 10)
-    [ "$n" -gt 0 ] && ok "$n flow packets left for $COLL in 10 s" || bad "no flow packets leave for $COLL in 10 s"
+  if have_tcpdump; then echo "  watching up to 40 s (first flows leave after the idle timeout)"; n=$(sent 40)
+    [ "$n" -gt 0 ] && ok "$n flow packets left for $COLL" || bad "no flow packets leave for $COLL in 40 s"
   else warn "tcpdump missing: cannot see the export"; fi
   journalctl --since "-15min" --no-pager 2>/dev/null | grep -E 'nprobe\[' | grep -E 'Flow export stats|drop stats' | tail -2 | sed 's/^/  /'
 
@@ -139,7 +139,7 @@ check() {
 have_tcpdump() { command -v tcpdump >/dev/null 2>&1; }
 
 stopnp() {   # stop every nprobe and wait until it is really gone (licence: one instance)
-  local i; pkill -x nprobe 2>/dev/null
+  local i; systemctl stop $UNIT 2>/dev/null; pkill -x nprobe 2>/dev/null; pkill -f "(^|/)nprobe( |$)" 2>/dev/null
   for i in $(seq 1 20); do [ -z "$(pids)" ] && return 0; sleep 1; done
   pkill -9 -x nprobe 2>/dev/null; sleep 2; [ -z "$(pids)" ] || echo "  WARN  nprobe still running: $(pids)"; }
 start_nprobe() {
@@ -167,7 +167,7 @@ fix)
     cmp -s /proc/$p/cmdline $CMDF || { systemctl is-active --quiet $UNIT || need=1; }; done
   [ "${FORCE:-0}" = 1 ] && need=1
   [ -n "$P" ] && [ -z "$(ring)" ] && need=1
-  if [ $need = 0 ] && have_tcpdump && [ "$(sent 10)" = 0 ]; then need=1; fi
+  if [ $need = 0 ] && have_tcpdump && [ "$(sent 40)" = 0 ]; then need=1; fi
   if [ $need = 1 ]; then
     [ -n "$P" ] && { echo "  stopping nprobe: $P"; systemctl stop $UNIT 2>/dev/null; stopnp; }
     echo "  starting nprobe with the profile ($CMDF)"; start_nprobe
