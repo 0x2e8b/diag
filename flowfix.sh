@@ -11,10 +11,15 @@
 #                           to see whether Sycope rejects a field of nprobe 11.2; back: bash flowfix.sh fix
 # Profile = nprobe-sycope.args in this repo (one argument per line), recorded from the process that ran
 # 2026-09-23..2026-12-09; PROFILE=host uses /root/ntopup/nprobe.cmdline from the host instead.
+# IFACES=eno1np0,eno2np1 overrides the capture interface(s) of the profile (one nprobe, one PF_RING ring on
+# both NICs, like n2disk). Do it after flows are back with the plain profile, then FORCE=1 ... fix, then unit.
+# Ubuntu 24.04: everything is in the journal (no /var/log/syslog).
 # Never touches n2disk or the licence files.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); HOSTF=/root/ntopup/nprobe.cmdline; ST=/root/flowfix; mkdir -p $ST
-if [ "${PROFILE:-repo}" = host ]; then CMDF=$HOSTF; else CMDF=$ST/profile.cmdline; tr '\n' '\0' < $HERE/nprobe-sycope.args > $CMDF; fi
+if [ "${PROFILE:-repo}" = host ]; then SRC=$(tr '\0' '\n' < $HOSTF 2>/dev/null); else SRC=$(cat $HERE/nprobe-sycope.args 2>/dev/null); fi
+CMDF=$ST/profile.cmdline
+printf '%s\n' "$SRC" | awk -v ifs="${IFACES:-}" 'p&&ifs!=""{print ifs; p=0; next} {p=($0=="-i"); print}' | tr '\n' '\0' > $CMDF
 CORE="%IPV4_SRC_ADDR %IPV4_DST_ADDR %IPV6_SRC_ADDR %IPV6_DST_ADDR %INPUT_SNMP %OUTPUT_SNMP %IN_PKTS %IN_BYTES %FIRST_SWITCHED %LAST_SWITCHED %L4_SRC_PORT %L4_DST_PORT %TCP_FLAGS %PROTOCOL %SRC_TOS %SRC_VLAN %L7_PROTO"
 LOG=$ST/flowfix-$(date +%Y%m%d-%H%M%S).log; exec > >(tee -a $LOG) 2>&1
 UNIT=nprobe-sycope.service
@@ -25,9 +30,11 @@ bad()  { echo "  FAIL  $*"; FAILS=$((FAILS+1)); }
 warn() { echo "  WARN  $*"; }
 die()  { echo; echo "STOP: $*"; echo "log: $LOG"; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root"
-[ -s "$CMDF" ] || die "$CMDF missing (git pull, or PROFILE=host needs $HOSTF)"
+[ -n "$SRC" ] || die "no profile: git pull (nprobe-sycope.args), or PROFILE=host needs $HOSTF"
 arg()  { tr '\0' '\n' < "$CMDF" | awk -v o="$1" 'f{print; exit} $0==o{f=1}'; }   # value after option $1
 COLL=$(arg -n); IFACE=$(arg -i); CHOST=${COLL%:*}; CPORT=${COLL##*:}
+N2IF=$(sed -nE 's/^\s*(-i|--interface)[= ]+//p' /etc/n2disk/n2disk.conf 2>/dev/null | head -1)
+ALLIF=$(echo "$IFACE,$N2IF" | tr ',' '\n' | grep . | sort -u | tr '\n' ' ')
 pids() { pgrep -x nprobe; }
 ring() { local p; for p in $(pids); do ls /proc/net/pf_ring/ 2>/dev/null | grep -E "^$p-" ; done; }
 ringpk() { awk -F': *' '/^Tot Packets/{print $2}' /proc/net/pf_ring/$1 2>/dev/null; }
@@ -60,7 +67,7 @@ logs() {
     [ -f "$f" ] || continue; x=$(tail -n 3000 "$f" | grp 6)
     [ -n "$x" ] && { echo "  -- $f (last 3000 lines)"; echo "$x"; }; done
   if [ -n "$(pids)" ]; then x=$(for r in $(ring); do awk -F': *' '/^Tot Pkt Lost/{print "    ring '"$r"' lost so far: " $2}' /proc/net/pf_ring/$r; done); [ -n "$x" ] && { echo "  -- PF_RING"; echo "$x"; }; fi
-  for i in $IFACE eno2np1; do [ -d /sys/class/net/$i ] && echo "  -- $i: link $(cat /sys/class/net/$i/operstate), rx_missed_errors $(cat /sys/class/net/$i/statistics/rx_missed_errors 2>/dev/null) (cumulative, wraps at 2^32)"; done; }
+  for i in $ALLIF; do [ -d /sys/class/net/$i ] && echo "  -- $i: link $(cat /sys/class/net/$i/operstate), rx_missed_errors $(cat /sys/class/net/$i/statistics/rx_missed_errors 2>/dev/null) (cumulative, wraps at 2^32)"; done; }
 
 check() {
   FAILS=0
@@ -69,9 +76,11 @@ check() {
   df -P / /storage/pcaps 2>/dev/null | awk 'NR>1{u=$5+0; printf "  disk %-22s %s used\n", $6, $5; if(u>=98) f=1} END{exit f}' || bad "a filesystem is full"
 
   hdr "profile"
-  echo "  using $CMDF ($([ "${PROFILE:-repo}" = host ] && echo host copy || echo repo nprobe-sycope.args))"
-  if [ -s $HOSTF ] && [ "$CMDF" != $HOSTF ]; then cmp -s $CMDF $HOSTF && ok "host copy $HOSTF is identical to the repo profile" ||
-    { warn "host copy $HOSTF differs from the repo profile:"; diff <(tr '\0' '\n' < $HOSTF) <(tr '\0' '\n' < $CMDF) | head -8 | sed 's/^/      /'; }; fi
+  echo "  using $([ "${PROFILE:-repo}" = host ] && echo "host copy $HOSTF" || echo "repo nprobe-sycope.args")${IFACES:+, interfaces overridden: $IFACES}"
+  echo "  nprobe captures: $IFACE    n2disk records: ${N2IF:-?}"
+  for i in $(echo "$N2IF" | tr ',' ' '); do echo ",$IFACE," | grep -q ",$i," || warn "$i is recorded by n2disk but nprobe does not read it: no flows from it in Sycope (IFACES=$N2IF FORCE=1 bash flowfix.sh fix)"; done
+  if [ -s $HOSTF ] && [ "${PROFILE:-repo}" != host ]; then cmp -s <(tr '\n' '\0' < $HERE/nprobe-sycope.args) $HOSTF && ok "host copy $HOSTF is identical to the repo profile" ||
+    { [ -n "${IFACES:-}" ] && echo "  (host copy compared before the IFACES override)"; warn "host copy $HOSTF differs from the repo profile:"; diff <(tr '\0' '\n' < $HOSTF) $HERE/nprobe-sycope.args | head -8 | sed 's/^/      /'; }; fi
   hdr "nprobe processes"
   P=$(pids)
   if [ -z "$P" ]; then bad "no nprobe running: no flows go to Sycope (after a reboot it does not start by itself unless '$UNIT' is installed)"
@@ -99,7 +108,9 @@ check() {
   if [ -z "$R" ] && [ -n "$P" ]; then bad "nprobe has no PF_RING ring: it captures nothing"
   else for r in $R; do a=$(ringpk $r); sleep 3; b=$(ringpk $r)
       [ "${b:-0}" -gt "${a:-0}" ] && ok "ring $r receives $(( (b-a)/3 )) pkt/s" || bad "ring $r receives no packets (link / mirror on $IFACE?)"; done; fi
-  ip -br link show "$IFACE" 2>/dev/null | sed 's/^/  /'
+  for i in $ALLIF; do [ -d /sys/class/net/$i ] || { bad "interface $i does not exist"; continue; }
+    a=$(cat /sys/class/net/$i/statistics/rx_packets); sleep 2; b=$(cat /sys/class/net/$i/statistics/rx_packets)
+    echo "  $i: $(cat /sys/class/net/$i/operstate), $(( (b-a)/2 )) pkt/s at the driver"; done
 
   hdr "export to $COLL"
   echo "  route: $(ip route get $CHOST 2>/dev/null | head -1)"
@@ -146,6 +157,7 @@ minimal)
   P=$(pids); [ -n "$P" ] && { systemctl stop $UNIT 2>/dev/null; pkill -x nprobe; sleep 3; pkill -9 -x nprobe 2>/dev/null; }
   ( cd /root && nprobe -n "$COLL" -i "$IFACE" -t 60 -d 15 -u 1 -Q 2 -V 10 -T "$CORE" -G >/dev/null 2>&1 ); sleep 8
   echo "  started: $(pgrep -a -x nprobe | cut -c1-100)"
+  echo "  interfaces: $IFACE"
   echo "  if Sycope shows flows now and not with the full profile, a field of the profile is the problem on nprobe 11.2"
   echo "  back to the customer profile: bash flowfix.sh fix"
   check ;;
